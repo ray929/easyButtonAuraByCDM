@@ -736,6 +736,25 @@ function B.ScheduleRefresh(delay)
     end)
 end
 
+-- 法术书变化后的 CDM 重扫（防抖 + 双时点）。
+-- 与 ScheduleRefresh 分开：必须走 B.Rescan（重扫查看器活动帧 → 重新登记帧上的 spellID
+-- → 重建条目 → 刷新发光），单纯 RefreshAll 不重扫 CDM，修不了查看器侧的登记失效。
+-- 双时点与登录时 0.5s / 2.0s 两次 Rescan 同理：查看器可能分帧重建，单次扫描有可能
+-- 落在空帧的过渡态（Rescan 遇 0 帧会保留旧表，等于没扫）。
+local rescanTimerA, rescanTimerB
+function B.ScheduleRescan()
+    if rescanTimerA then rescanTimerA:Cancel() end
+    if rescanTimerB then rescanTimerB:Cancel() end
+    rescanTimerA = C_Timer.NewTimer(0.2, function()
+        rescanTimerA = nil
+        B.Rescan()
+    end)
+    rescanTimerB = C_Timer.NewTimer(1.2, function()
+        rescanTimerB = nil
+        B.Rescan()
+    end)
+end
+
 -- =========================================================
 -- 事件驱动
 -- =========================================================
@@ -756,6 +775,11 @@ local eventFrame = CreateFrame("Frame")
 eventFrame:RegisterEvent("PLAYER_LOGIN")
 eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 eventFrame:RegisterEvent("ACTIVE_PLAYER_SPECIALIZATION_CHANGED")
+-- 法术书变化（学到新技能 / 新 Rank）：CDM 查看器会重建或复用 item frame，帧上的
+-- __EBACSpellID 登记随之失效 → 光环激活信号断掉，发光 / 反发光卡在旧状态。
+-- ⚠️ 只注册 SPELLS_CHANGED，不注册 PLAYER_LEVEL_UP：Forever 升级不会自动学技能，
+--    升 Rank 要去训练师学，法术书变化由 SPELLS_CHANGED 覆盖（用户 2026-11-15 指定）。
+eventFrame:RegisterEvent("SPELLS_CHANGED")
 eventFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
 eventFrame:RegisterEvent("PLAYER_REGEN_DISABLED")
 -- 追踪 player（自身 buff / 自身减益）与 target（自己挂在目标身上的 DoT 等）
@@ -775,6 +799,12 @@ eventFrame:SetScript("OnEvent", function(_, event)
         C_Timer.After(0.5, function() EnsureHooks(); B.Rescan() end)
     elseif event == "ACTIVE_PLAYER_SPECIALIZATION_CHANGED" then
         B.SelectSpec()
+    elseif event == "SPELLS_CHANGED" then
+        -- 学到新技能 / 新 Rank：主动重扫 CDM，等价于用户手动打开一次配置窗口
+        -- （窗口 OnShow 会 Rescan）。1s 签名巡检可能看不到这种变化——主 spellID 未变，
+        -- 但 item frame 已被重建 / 复用、帧上的登记失效，签名不变就不会触发重扫。
+        -- 双时点延迟：等查看器完成重建（Forever 荆棘术升 Rank 后反发光卡住，2026-11-15 实测）。
+        B.ScheduleRescan()
     elseif event == "UNIT_AURA" or event == "PLAYER_TARGET_CHANGED" then
         -- 切目标：unit token 未变但实体已变 → 目标单位槽位候选强制重置（坑 17），
         -- 否则倒计时可能冻在旧目标的光环实例上。UNIT_AURA（同实体光环增删）无需重置。
