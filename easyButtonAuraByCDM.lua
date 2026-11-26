@@ -539,6 +539,58 @@ function B.BuildSpellButtonMap()
     return map
 end
 
+-- 一次性扫描所有动作条，建立【技能名】-> 按钮全局名 映射（首个匹配为准）。
+-- 用途：Forever 同一技能每级是不同 spellID、名字相同。升 Rank 后存档里的 bindSpell 与
+-- 按钮上载的新 ID 不再相等，只按 ID 精确比对会永远失配（配置窗口红字「不在动作条上」、
+-- 覆盖层不挂靠）。名字是这里唯一稳定的锚，故按名字做回退匹配。
+function B.BuildSpellNameButtonMap()
+    local map = {}
+    for _, name in ipairs(B.GetActionBarButtonNames()) do
+        local sid = GetButtonSpellID(name)
+        if sid then
+            local ok, info = pcall(C_Spell.GetSpellInfo, sid)
+            if ok and info and info.name and info.name ~= "" and not map[info.name] then
+                map[info.name] = name
+            end
+        end
+    end
+    return map
+end
+
+-- 绑定的目标技能名：优先读绑定时存下的名字（cfg.bindSpellName）。
+-- 升 Rank 后旧 ID 的 C_Spell.GetSpellInfo 可能已查不到名字（部分客户端返回 ID 数字串），
+-- 所以以存档名字为准；老存档没这个字段时用旧 ID 现查一次，兼作迁移。
+function B.GetBindingSpellName(cfg)
+    if not cfg then return nil end
+    local saved = cfg.bindSpellName
+    if type(saved) == "string" and saved ~= "" then return saved end
+    local id = cfg.bindSpell
+    if not id then return nil end
+    local ok, info = pcall(C_Spell.GetSpellInfo, id)
+    if ok and info and info.name and info.name ~= ""
+        and tostring(info.name) ~= tostring(id) then
+        return info.name
+    end
+    return nil
+end
+
+-- 解析「绑定 → 动作条按钮」：先按 spellID 精确匹配，失配再按技能名匹配同名各 Rank。
+-- cache 为调用方在同一轮内复用的表（{ id=..., name=... }），name 索引懒建：
+-- bindings 全部精确命中时不会遍历动作条查 GetSpellInfo（1s 巡检也不会多付这份开销）。
+-- fallbackName（可选）：本绑定的 CDM 光环名。老存档没有 bindSpellName、且旧 ID 已反查不到
+-- 名字时用它兜底 —— 对「光环名 = 技能名」的情形（荆棘术这类）能直接救回来。
+function B.ResolveBoundButton(cfg, cache, fallbackName)
+    if not cfg or not cfg.bindSpell then return nil end
+    cache = cache or {}
+    cache.id = cache.id or B.BuildSpellButtonMap()
+    local exact = cache.id[cfg.bindSpell]
+    if exact then return exact end
+    if cache.name == nil then cache.name = B.BuildSpellNameButtonMap() end
+    local spellName = B.GetBindingSpellName(cfg) or fallbackName
+    if not spellName then return nil end
+    return cache.name[spellName]
+end
+
 -- 某按钮当前所载技能是否仍等于该绑定的目标技能。
 -- true / false（不匹配，按钮已被翻页或换技能改作他用）/ nil（无法判定，勿据此隐藏）。
 -- expectAction（可选，挂靠时记录的 btn.action）：精确比对无法判定（战斗中 GetActionInfo 的 id
@@ -550,7 +602,20 @@ function B.ButtonMatchesBinding(buttonName, auraSpellID, expectAction)
     if not target then return nil end
     local state = GetButtonSpellState(buttonName)
     if state == false then return false end        -- 空槽：肯定不在此按钮
-    if type(state) == "number" then return state == target end -- 精确比对：读到 spellID，直接比
+    if type(state) == "number" then
+        if state == target then return true end     -- 精确比对：读到 spellID，直接比
+        -- 升 Rank：按钮载的是同一技能的另一个 Rank（spellID 变、名字不变）→ 按名字认定匹配。
+        -- 不放开这层的话，升 Rank 后 1s 巡检会立刻判「不匹配」把覆盖层停靠撤下。
+        -- 名字来源与 ResolveBoundButton 保持一致（存盘名 → 光环名兜底），否则会出现
+        -- 「挂靠成功但巡检立刻停靠」的自相矛盾。
+        local wantName = B.GetBindingSpellName(cfg)
+            or (B.knownBuffs and B.knownBuffs[auraSpellID] and B.knownBuffs[auraSpellID].name)
+        if wantName then
+            local ok, info = pcall(C_Spell.GetSpellInfo, state)
+            if ok and info and info.name == wantName then return true end
+        end
+        return false
+    end
     -- 无法判定（宏 / secret）：回退 action 槽位 ID 比对
     if expectAction then
         local cur = B.GetButtonActionID(buttonName)
@@ -692,10 +757,20 @@ local function WriteBinding(spellID, mutate)
     B.db.bindings[spellID] = cfg
 end
 
--- 绑定某 CDM 增益到「目标技能」（targetSpellID = nil 表示解绑，保留其它显示选项）
+-- 绑定某 CDM 增益到「目标技能」（targetSpellID = nil 表示解绑，保留其它显示选项）。
+-- 同时把目标技能名存进 cfg.bindSpellName：Forever 升 Rank 后旧 spellID 反查名字会落空，
+-- 名字必须在绑定时就记下来，否则升 Rank 后无从按名字回退（见 B.ResolveBoundButton）。
 function B.SetBoundSpell(spellID, targetSpellID)
     if not spellID or not B.db then return end
-    WriteBinding(spellID, function(cfg) cfg.bindSpell = targetSpellID end)
+    local name
+    if targetSpellID then
+        local ok, info = pcall(C_Spell.GetSpellInfo, targetSpellID)
+        if ok and info and info.name and info.name ~= "" then name = info.name end
+    end
+    WriteBinding(spellID, function(cfg)
+        cfg.bindSpell = targetSpellID
+        cfg.bindSpellName = name
+    end)
     B.NotifyBindingsChanged()
 end
 

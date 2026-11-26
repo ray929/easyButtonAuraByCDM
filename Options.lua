@@ -89,7 +89,7 @@ local function CommitEdit(row)
         else
             row.status:SetText(L("ERR_INVALID"))
             row.status:SetTextColor(1, 0.35, 0.35)
-            row.edit:SetText(prev and B.GetSpellDisplayName(prev) or "")
+            row.edit:SetText(prev and (B.GetBindingSpellName(cfg) or B.GetSpellDisplayName(prev)) or "")
         end
     end
 
@@ -174,7 +174,8 @@ local function CreateRow(index)
     row.edit:SetScript("OnEscapePressed", function()
         row._committing = true
         local cfg = B.GetBinding(row.spellID)
-        row.edit:SetText(cfg and cfg.bindSpell and B.GetSpellDisplayName(cfg.bindSpell) or "")
+        row.edit:SetText(cfg and cfg.bindSpell
+            and (B.GetBindingSpellName(cfg) or B.GetSpellDisplayName(cfg.bindSpell)) or "")
         row.edit:ClearFocus()
         row._committing = false
     end)
@@ -233,7 +234,7 @@ local function CreateRow(index)
     return row
 end
 
-local function UpdateRow(row, spellID, buttonMap)
+local function UpdateRow(row, spellID, cache)
     local buff = B.knownBuffs and B.knownBuffs[spellID]
     row.name:SetText(buff and buff.name or B.GetSpellDisplayName(spellID))
     row.icon.spellID = spellID
@@ -247,12 +248,16 @@ local function UpdateRow(row, spellID, buttonMap)
     --    而初次 SetText 发生在窗口尚隐藏时（字体度量未就绪），内部水平滚动偏移会算错，
     --    文字被滚到框外看不见（鼠标拖动选择才显现）。先清空强制其按当前尺寸重算偏移。
     if not row.edit:HasFocus() then
-        local text = bound and B.GetSpellDisplayName(bound) or ""
+        -- 优先用绑定时存下的名字：升 Rank 后旧 spellID 反查名字会落空，显示成数字串
+        local text = bound and (B.GetBindingSpellName(cfg) or B.GetSpellDisplayName(bound)) or ""
         row.edit:SetText("")
         row.edit:SetText(text)
     end
 
-    if bound and not buttonMap[bound] then
+    -- 「不在动作条上」判据必须与挂靠同源（ID 精确 → 技能名回退 → 光环名兜底），
+    -- 否则升 Rank 后按钮明明还在，这里却一直报红字。
+    local auraName = B.knownBuffs and B.knownBuffs[spellID] and B.knownBuffs[spellID].name
+    if bound and not B.ResolveBoundButton(cfg, cache, auraName) then
         row.status:SetText(L("STATUS_NOT_ON_BAR"))
         row.status:SetTextColor(1, 0.4, 0.4)
     else
@@ -295,7 +300,8 @@ local function DoRefresh()
     end
 
     local list = BuildRowList()
-    local buttonMap = B.BuildSpellButtonMap()
+    -- 本轮共用的按钮解析缓存：id 索引必建，name 索引只在精确匹配失配时懒建
+    local cache = {}
 
     for i = 1, #list do
         local spellID = list[i]
@@ -306,7 +312,7 @@ local function DoRefresh()
         end
         row.spellID = spellID
         row:Show()
-        UpdateRow(row, spellID, buttonMap)
+        UpdateRow(row, spellID, cache)
     end
     for i = #list + 1, #rows do
         rows[i].spellID = nil

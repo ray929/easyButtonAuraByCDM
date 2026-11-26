@@ -516,7 +516,8 @@ function B.RebuildEntries()
         return
     end
     local bindings = B.GetBindings()
-    local map = B.BuildSpellButtonMap()
+    -- 同一轮内复用的解析缓存：id 索引必建，name 索引只在精确匹配失配时懒建
+    local cache = {}
     local known = B.knownBuffs or {}
 
     -- ① 创建 + 解析按钮：仅当该光环当前仍在 CDM 中【已启用】且已绑定目标技能时才建立条目
@@ -530,7 +531,10 @@ function B.RebuildEntries()
             end
             -- ⚠️ 先填好 button 再建容器：BuildContainer 要量按钮尺寸来算比例锚点
             --    （按钮暂缺时为 nil → 容器按默认尺寸创建并停靠，不影响创建本身）
-            local buttonName = map[cfg.bindSpell]
+            -- 解析走 ResolveBoundButton：ID 精确匹配失败后按技能名回退（Forever 升 Rank 场景）；
+            -- 老存档无 bindSpellName 时再拿光环名兜底
+            local auraName = known[spellID] and known[spellID].name
+            local buttonName = B.ResolveBoundButton(cfg, cache, auraName)
             e.buttonName = buttonName
             e.button = buttonName and _G[buttonName] or nil
             -- 记录挂靠时的 action 槽位 ID：战斗中精确比对读不到 spellID 时用它做回退（见
@@ -572,7 +576,8 @@ function B.RebindButtons()
     if B.IsEnabled and not B.IsEnabled() then return false end
     local bindings = B.GetBindings()
     local known = B.knownBuffs or {}
-    local map, changed = nil, false
+    local cache = {}
+    local changed = false
     for spellID, cfg in pairs(bindings) do
         if known[spellID] and cfg.bindSpell then
             local e = entries[spellID]
@@ -581,8 +586,8 @@ function B.RebindButtons()
                 entries[spellID] = e
             end
             if not e.buttonName then
-                map = map or B.BuildSpellButtonMap()
-                local buttonName = map[cfg.bindSpell]
+                local auraName = known[spellID] and known[spellID].name
+                local buttonName = B.ResolveBoundButton(cfg, cache, auraName)
                 if buttonName then
                     e.buttonName = buttonName
                     e.button = _G[buttonName]
